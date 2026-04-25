@@ -1,5 +1,6 @@
 import os
 import shutil
+import tempfile
 import zipfile
 
 import gradio as gr
@@ -15,9 +16,6 @@ from config import (
 )
 from services.drive_service import DriveService
 from services.gemini_service import GeminiService, postprocess_image
-
-OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "output")
-os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 drive = DriveService()
 gemini = GeminiService(api_key=GEMINI_API_KEY, model=GEMINI_MODEL)
@@ -58,7 +56,7 @@ def list_images_in_folder(folder_id):
     return gr.update(choices=choices), f"Found {len(choices)} images."
 
 
-def process_single(input_folder, selected_image, prompt, max_edge, grayscale, deskew):
+def process_single(input_folder, output_folder_id, selected_image, prompt, max_edge, grayscale, deskew):
     if not drive.is_authenticated():
         return None, "Authenticate with Google Drive first."
 
@@ -77,8 +75,7 @@ def process_single(input_folder, selected_image, prompt, max_edge, grayscale, de
                 target = img
                 break
 
-    tmpdir = os.path.join(OUTPUT_DIR, "tmp")
-    os.makedirs(tmpdir, exist_ok=True)
+    tmpdir = tempfile.mkdtemp()
 
     input_path = os.path.join(tmpdir, target["name"])
     drive.download_file(target["id"], input_path)
@@ -86,9 +83,11 @@ def process_single(input_folder, selected_image, prompt, max_edge, grayscale, de
     try:
         image_data, mime_type = gemini.enhance_image(input_path, full_prompt)
     except Exception as e:
+        shutil.rmtree(tmpdir, ignore_errors=True)
         return None, f"Gemini error: {e}"
 
     if not image_data:
+        shutil.rmtree(tmpdir, ignore_errors=True)
         return None, "Gemini returned no image. Try a different prompt."
 
     image_data, mime_type = postprocess_image(image_data, int(max_edge), grayscale)
@@ -98,15 +97,23 @@ def process_single(input_folder, selected_image, prompt, max_edge, grayscale, de
     ext = _mime_to_ext(mime_type)
     basename = os.path.splitext(target["name"])[0]
     out_name = f"enhanced_{basename}{ext}"
-    out_path = os.path.join(OUTPUT_DIR, out_name)
+    # Use OS temp dir so file survives for Gradio display + download
+    persist_dir = os.path.join(tempfile.gettempdir(), "gemini_enhancer")
+    os.makedirs(persist_dir, exist_ok=True)
+    out_path = os.path.join(persist_dir, out_name)
     with open(out_path, "wb") as f:
         f.write(image_data)
 
+    drive_link = ""
+    if output_folder_id:
+        drive.upload_file(out_path, output_folder_id, name=out_name)
+        drive_link = " Uploaded to Drive."
+
     shutil.rmtree(tmpdir, ignore_errors=True)
-    return out_path, f"Done. Enhanced: {target['name']}"
+    return out_path, f"Done. Enhanced: {target['name']}.{drive_link} Use the download button to save locally."
 
 
-def process_batch(input_folder, output_folder, prompt, max_edge, grayscale, deskew, progress=gr.Progress()):
+def process_batch(input_folder, output_folder_id, prompt, max_edge, grayscale, deskew, progress=gr.Progress()):
     if not drive.is_authenticated():
         return [], "Authenticate with Google Drive first."
 
@@ -119,8 +126,7 @@ def process_batch(input_folder, output_folder, prompt, max_edge, grayscale, desk
     if not images:
         return [], "No images found in the input folder."
 
-    input_dir = os.path.join(OUTPUT_DIR, "batch_input")
-    os.makedirs(input_dir, exist_ok=True)
+    input_dir = tempfile.mkdtemp()
 
     for i, img in enumerate(images):
         progress(i / len(images), desc=f"Downloading {img['name']}...")
@@ -136,6 +142,9 @@ def process_batch(input_folder, output_folder, prompt, max_edge, grayscale, desk
 
     results = gemini.batch_enhance(input_paths, full_prompt, on_progress)
 
+    persist_dir = os.path.join(tempfile.gettempdir(), "gemini_enhancer")
+    os.makedirs(persist_dir, exist_ok=True)
+
     gallery_paths = []
     uploaded_count = 0
     for r in results:
@@ -144,16 +153,19 @@ def process_batch(input_folder, output_folder, prompt, max_edge, grayscale, desk
         r["data"], _ = postprocess_image(r["data"], int(max_edge), grayscale)
         basename = os.path.splitext(os.path.basename(r["input"]))[0]
         out_name = f"enhanced_{basename}{r['ext']}"
-        out_path = os.path.join(OUTPUT_DIR, out_name)
+        out_path = os.path.join(persist_dir, out_name)
         with open(out_path, "wb") as f:
             f.write(r["data"])
 
-        drive.upload_file(out_path, output_folder, name=out_name)
+        if output_folder_id:
+            drive.upload_file(out_path, output_folder_id, name=out_name)
+            uploaded_count += 1
         gallery_paths.append(out_path)
-        uploaded_count += 1
 
     shutil.rmtree(input_dir, ignore_errors=True)
-    summary = f"Done. {uploaded_count}/{len(images)} enhanced. Saved to output/ and uploaded to Drive."
+
+    drive_msg = f" Uploaded {uploaded_count} to Drive." if output_folder_id else ""
+    summary = f"Done. {len(gallery_paths)}/{len(images)} enhanced.{drive_msg} Use 'Export All as ZIP' to download."
     return gallery_paths, summary
 
 
@@ -164,7 +176,7 @@ def refresh_preview(input_folder, progress=gr.Progress()):
     if not images:
         return [], "No images found."
 
-    preview_dir = os.path.join(OUTPUT_DIR, "preview")
+    preview_dir = os.path.join(tempfile.gettempdir(), "gemini_enhancer_preview")
     os.makedirs(preview_dir, exist_ok=True)
 
     paths = []
@@ -179,23 +191,23 @@ def refresh_preview(input_folder, progress=gr.Progress()):
 def export_single(image_path):
     if not image_path or not os.path.exists(image_path):
         return None
-    basename = os.path.basename(image_path)
-    dest = os.path.join(OUTPUT_DIR, f"export_{basename}")
-    shutil.copy2(image_path, dest)
-    return dest
+    return image_path
 
 
 def export_all_batch():
+    persist_dir = os.path.join(tempfile.gettempdir(), "gemini_enhancer")
+    if not os.path.isdir(persist_dir):
+        return None
     enhanced = [
-        f for f in os.listdir(OUTPUT_DIR)
-        if f.startswith("enhanced_") and not os.path.isdir(os.path.join(OUTPUT_DIR, f))
+        f for f in os.listdir(persist_dir)
+        if f.startswith("enhanced_") and os.path.isfile(os.path.join(persist_dir, f))
     ]
     if not enhanced:
         return None
-    zip_path = os.path.join(OUTPUT_DIR, "export_all.zip")
+    zip_path = os.path.join(persist_dir, "export_all.zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for fname in enhanced:
-            zf.write(os.path.join(OUTPUT_DIR, fname), fname)
+            zf.write(os.path.join(persist_dir, fname), fname)
     return zip_path
 
 
@@ -203,7 +215,7 @@ with gr.Blocks(title="Gemini Image Enhancer", theme=gr.themes.Soft()) as app:
     gr.Markdown("# Gemini Image Enhancer")
     gr.Markdown(
         "Enhance images from Google Drive using Gemini AI. "
-        "Results are uploaded back to Drive."
+        "Results are uploaded to Drive. Use the download buttons to save locally."
     )
 
     with gr.Row():
@@ -295,7 +307,7 @@ with gr.Blocks(title="Gemini Image Enhancer", theme=gr.themes.Soft()) as app:
     )
     single_btn.click(
         process_single,
-        inputs=[input_folder, image_selector, prompt, max_edge, grayscale, deskew],
+        inputs=[input_folder, output_folder, image_selector, prompt, max_edge, grayscale, deskew],
         outputs=[single_result, single_status],
     )
     process_btn.click(
