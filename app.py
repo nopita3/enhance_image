@@ -1,26 +1,40 @@
 import os
 import shutil
 import tempfile
+import time
 import zipfile
 
 import gradio as gr
+from google.genai.errors import ServerError
+from statics.theme import build_theme
 
 from config import (
     DEFAULT_PROMPT,
-    GEMINI_API_KEY,
     GEMINI_MODEL,
-    INPUT_FOLDER_ID,
-    OUTPUT_FOLDER_ID,
     OUTPUT_MAX_EDGE,
     OUTPUT_GRAYSCALE,
 )
-from services.drive_service import DriveService
-from services.gemini_service import GeminiService, postprocess_image
-
-drive = DriveService()
-gemini = GeminiService(api_key=GEMINI_API_KEY, model=GEMINI_MODEL)
+from services.gemini_service import GeminiService, postprocess_image, _mime_to_ext
 
 DESkew_SUFFIX = " Correct any skew or tilt to make the image perfectly aligned and straight."
+
+PERSIST_DIR = os.path.join(tempfile.gettempdir(), "gemini_enhancer")
+
+STATIC_DIR = os.path.join(os.path.dirname(__file__), "statics")
+
+
+def load_css():
+    css_path = os.path.join(STATIC_DIR, "style.css")
+    if os.path.exists(css_path):
+        with open(css_path) as f:
+            return f.read()
+    return ""
+
+
+def get_gemini(api_key):
+    if not api_key or not api_key.strip():
+        return None
+    return GeminiService(api_key=api_key, model=GEMINI_MODEL)
 
 
 def build_prompt(base_prompt, deskew):
@@ -30,300 +44,264 @@ def build_prompt(base_prompt, deskew):
     return prompt
 
 
-def authenticate_drive():
-    try:
-        drive.authenticate()
-        return "Connected to Google Drive"
-    except Exception as e:
-        return f"Error: {e}"
+# --- Processing functions ---
 
-
-def load_folders():
-    if not drive.is_authenticated():
-        return gr.update(choices=[]), "Authenticate first."
-    folders = drive.list_folders()
-    choices = [(f["name"], f["id"]) for f in folders]
-    return gr.update(choices=choices), f"Found {len(choices)} folders."
-
-
-def list_images_in_folder(folder_id):
-    if not drive.is_authenticated():
-        return gr.update(choices=[]), "Authenticate first."
-    if not folder_id:
-        return gr.update(choices=[]), "Select a folder first."
-    images = drive.list_images(folder_id)
-    choices = [(img["name"], img["id"]) for img in images]
-    return gr.update(choices=choices), f"Found {len(choices)} images."
-
-
-def process_single(input_folder, output_folder_id, selected_image, prompt, max_edge, grayscale, deskew):
-    if not drive.is_authenticated():
-        return None, "Authenticate with Google Drive first."
+def process_single(api_key, image, prompt, max_edge, grayscale, deskew):
+    gemini = get_gemini(api_key)
+    if not gemini:
+        return None, "Enter your Gemini API key in the sidebar."
+    if not image:
+        return None, "Upload an image first."
 
     full_prompt = build_prompt(prompt, deskew)
     if not full_prompt.strip():
         return None, "Enter an enhancement prompt."
 
-    images = drive.list_images(input_folder)
-    if not images:
-        return None, "No images found in the input folder."
-
-    target = images[0]
-    if selected_image:
-        for img in images:
-            if img["id"] == selected_image:
-                target = img
-                break
-
-    tmpdir = tempfile.mkdtemp()
-
-    input_path = os.path.join(tmpdir, target["name"])
-    drive.download_file(target["id"], input_path)
-
     try:
-        image_data, mime_type = gemini.enhance_image(input_path, full_prompt)
+        image_data, mime_type = gemini.enhance_image(image, full_prompt)
     except Exception as e:
-        shutil.rmtree(tmpdir, ignore_errors=True)
         return None, f"Gemini error: {e}"
 
     if not image_data:
-        shutil.rmtree(tmpdir, ignore_errors=True)
         return None, "Gemini returned no image. Try a different prompt."
 
     image_data, mime_type = postprocess_image(image_data, int(max_edge), grayscale)
 
-    from services.gemini_service import _mime_to_ext
-
     ext = _mime_to_ext(mime_type)
-    basename = os.path.splitext(target["name"])[0]
+    basename = os.path.splitext(os.path.basename(image))[0]
     out_name = f"enhanced_{basename}{ext}"
-    # Use OS temp dir so file survives for Gradio display + download
-    persist_dir = os.path.join(tempfile.gettempdir(), "gemini_enhancer")
-    os.makedirs(persist_dir, exist_ok=True)
-    out_path = os.path.join(persist_dir, out_name)
+    os.makedirs(PERSIST_DIR, exist_ok=True)
+    out_path = os.path.join(PERSIST_DIR, out_name)
     with open(out_path, "wb") as f:
         f.write(image_data)
 
-    drive_link = ""
-    if output_folder_id:
-        drive.upload_file(out_path, output_folder_id, name=out_name)
-        drive_link = " Uploaded to Drive."
-
-    shutil.rmtree(tmpdir, ignore_errors=True)
-    return out_path, f"Done. Enhanced: {target['name']}.{drive_link} Use the download button to save locally."
+    return out_path, f"Done. Enhanced: {os.path.basename(image)}"
 
 
-def process_batch(input_folder, output_folder_id, prompt, max_edge, grayscale, deskew, progress=gr.Progress()):
-    if not drive.is_authenticated():
-        return [], "Authenticate with Google Drive first."
+def process_batch(api_key, images, prompt, max_edge, grayscale, deskew, progress=gr.Progress()):
+    gemini = get_gemini(api_key)
+    if not gemini:
+        return [], "Enter your Gemini API key in the sidebar."
+    if not images:
+        return [], "Upload images first."
 
     full_prompt = build_prompt(prompt, deskew)
     if not full_prompt.strip():
         return [], "Enter an enhancement prompt."
 
-    progress(0, desc="Scanning Google Drive for images...")
-    images = drive.list_images(input_folder)
-    if not images:
-        return [], "No images found in the input folder."
+    input_paths = [img for img in images]
+    total = len(input_paths)
 
-    input_dir = tempfile.mkdtemp()
+    phase_labels = {
+        "uploading": "Uploading images to Gemini",
+        "submitting": "Submitting batch job",
+        "processing": "Waiting for batch processing",
+        "downloading": "Downloading results",
+    }
 
-    for i, img in enumerate(images):
-        progress(i / len(images), desc=f"Downloading {img['name']}...")
-        dest = os.path.join(input_dir, img["name"])
-        drive.download_file(img["id"], dest)
+    def on_progress(current, total, phase="processing"):
+        label = phase_labels.get(phase, phase)
+        progress(current / (total or 1), desc=f"{label} ({current}/{total})...")
 
-    input_paths = [
-        os.path.join(input_dir, f) for f in os.listdir(input_dir)
-    ]
+    results, batch_id = gemini.submit_batch(input_paths, full_prompt, on_progress)
 
-    def on_progress(current, total):
-        progress(current / total, desc=f"Processing {current}/{total}...")
-
-    results = gemini.batch_enhance(input_paths, full_prompt, on_progress)
-
-    persist_dir = os.path.join(tempfile.gettempdir(), "gemini_enhancer")
-    os.makedirs(persist_dir, exist_ok=True)
+    os.makedirs(PERSIST_DIR, exist_ok=True)
 
     gallery_paths = []
-    uploaded_count = 0
     for r in results:
         if not r["success"]:
             continue
         r["data"], _ = postprocess_image(r["data"], int(max_edge), grayscale)
         basename = os.path.splitext(os.path.basename(r["input"]))[0]
         out_name = f"enhanced_{basename}{r['ext']}"
-        out_path = os.path.join(persist_dir, out_name)
+        out_path = os.path.join(PERSIST_DIR, out_name)
         with open(out_path, "wb") as f:
             f.write(r["data"])
-
-        if output_folder_id:
-            drive.upload_file(out_path, output_folder_id, name=out_name)
-            uploaded_count += 1
         gallery_paths.append(out_path)
 
-    shutil.rmtree(input_dir, ignore_errors=True)
-
-    drive_msg = f" Uploaded {uploaded_count} to Drive." if output_folder_id else ""
-    summary = f"Done. {len(gallery_paths)}/{len(images)} enhanced.{drive_msg} Use 'Export All as ZIP' to download."
+    summary = f"Batch ID: {batch_id} | Done. {len(gallery_paths)}/{total} enhanced."
     return gallery_paths, summary
 
 
-def refresh_preview(input_folder, progress=gr.Progress()):
-    if not drive.is_authenticated():
-        return [], "Authenticate first."
-    images = drive.list_images(input_folder)
+MAX_RETRIES = 3
+RETRY_BASE_DELAY = 10
+
+
+def _enhance_with_retries(gemini, img_path, prompt, max_edge, grayscale, progress, idx, total):
+    basename = os.path.splitext(os.path.basename(img_path))[0]
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        desc = f"[{idx}/{total}] {basename}"
+        if attempt > 1:
+            desc += f" (retry {attempt}/{MAX_RETRIES})"
+        progress((idx - 1) / total, desc=desc)
+
+        try:
+            image_data, mime_type = gemini.enhance_image(img_path, prompt)
+            if not image_data:
+                return None, "No image returned"
+            break
+        except ServerError as e:
+            if e.code in (503, 504) and attempt < MAX_RETRIES:
+                delay = RETRY_BASE_DELAY * attempt
+                progress((idx - 1) / total, desc=f"[{idx}/{total}] {basename} — {e.code}, retrying in {delay}s...")
+                time.sleep(delay)
+                continue
+            return None, f"Server error {e.code}"
+        except Exception as e:
+            return None, str(e)
+
+    image_data, mime_type = postprocess_image(image_data, int(max_edge), grayscale)
+    ext = _mime_to_ext(mime_type)
+    out_name = f"enhanced_{basename}{ext}"
+    os.makedirs(PERSIST_DIR, exist_ok=True)
+    out_path = os.path.join(PERSIST_DIR, out_name)
+    with open(out_path, "wb") as f:
+        f.write(image_data)
+    return out_path, None
+
+
+def process_sequential(api_key, images, prompt, max_edge, grayscale, deskew, progress=gr.Progress()):
+    gemini = get_gemini(api_key)
+    if not gemini:
+        return [], "Enter your Gemini API key in the sidebar."
     if not images:
-        return [], "No images found."
+        return [], "Upload images first."
 
-    preview_dir = os.path.join(tempfile.gettempdir(), "gemini_enhancer_preview")
-    os.makedirs(preview_dir, exist_ok=True)
+    full_prompt = build_prompt(prompt, deskew)
+    if not full_prompt.strip():
+        return [], "Enter an enhancement prompt."
 
-    paths = []
-    for i, img in enumerate(images[:20]):
-        progress(i / min(len(images), 20), desc=f"Loading preview {i+1}...")
-        dest = os.path.join(preview_dir, img["name"])
-        drive.download_file(img["id"], dest)
-        paths.append(dest)
-    return paths, f"Showing {len(paths)} of {len(images)} images."
+    total = len(images)
+    gallery_paths = []
+    failed = []
 
+    for i, img_path in enumerate(images, start=1):
+        out_path, err = _enhance_with_retries(
+            gemini, img_path, full_prompt, max_edge, grayscale, progress, i, total,
+        )
+        if out_path:
+            gallery_paths.append(out_path)
+        else:
+            name = os.path.basename(img_path)
+            failed.append(f"{name} ({err})")
 
-def export_single(image_path):
-    if not image_path or not os.path.exists(image_path):
-        return None
-    return image_path
+    progress(1.0, desc="Done")
+    summary = f"Done. {len(gallery_paths)}/{total} enhanced."
+    if failed:
+        summary += f" Failed: {'; '.join(failed)}"
+    return gallery_paths, summary
 
 
 def export_all_batch():
-    persist_dir = os.path.join(tempfile.gettempdir(), "gemini_enhancer")
-    if not os.path.isdir(persist_dir):
+    if not os.path.isdir(PERSIST_DIR):
         return None
     enhanced = [
-        f for f in os.listdir(persist_dir)
-        if f.startswith("enhanced_") and os.path.isfile(os.path.join(persist_dir, f))
+        f for f in os.listdir(PERSIST_DIR)
+        if f.startswith("enhanced_") and os.path.isfile(os.path.join(PERSIST_DIR, f))
     ]
     if not enhanced:
         return None
-    zip_path = os.path.join(persist_dir, "export_all.zip")
+    zip_path = os.path.join(PERSIST_DIR, "export_all.zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for fname in enhanced:
-            zf.write(os.path.join(persist_dir, fname), fname)
+            zf.write(os.path.join(PERSIST_DIR, fname), fname)
     return zip_path
 
 
-with gr.Blocks(title="Gemini Image Enhancer", theme=gr.themes.Soft()) as app:
-    gr.Markdown("# Gemini Image Enhancer")
-    gr.Markdown(
-        "Enhance images from Google Drive using Gemini AI. "
-        "Results are uploaded to Drive. Use the download buttons to save locally."
-    )
+# --- UI ---
+
+with gr.Blocks(title="Gemini Image Enhancer") as app:
+    gr.HTML("""
+        <div class="app-header">
+            <h1>Gemini Image Enhancer</h1>
+            <p>Enhance images with AI. Upload, process, download.</p>
+        </div>
+    """)
 
     with gr.Row():
-        drive_status = gr.Textbox(
-            label="Drive Status", value="Not connected", interactive=False
-        )
-        auth_btn = gr.Button("Connect Google Drive")
-        load_btn = gr.Button("Load Folders")
-
-    folder_msg = gr.Textbox(label="", visible=False)
-
-    with gr.Row():
-        input_folder = gr.Textbox(
-            label="Input Folder ID",
-            value=INPUT_FOLDER_ID,
-            placeholder="Paste Google Drive folder ID",
-        )
-        output_folder = gr.Textbox(
-            label="Output Folder ID",
-            value=OUTPUT_FOLDER_ID,
-            placeholder="Paste Google Drive folder ID",
-        )
-
-    prompt = gr.Textbox(
-        label="Enhancement Prompt",
-        value=DEFAULT_PROMPT,
-        lines=3,
-    )
-
-    with gr.Row():
-        max_edge = gr.Slider(
-            minimum=600,
-            maximum=3000,
-            value=OUTPUT_MAX_EDGE,
-            step=100,
-            label="Max Edge (px)",
-        )
-        grayscale = gr.Checkbox(
-            label="Convert to Grayscale (B&W)",
-            value=OUTPUT_GRAYSCALE,
-        )
-        deskew = gr.Checkbox(
-            label="Auto Deskew (fix tilted images)",
-            value=True,
-        )
-
-    with gr.Tabs():
-        with gr.Tab("Single Image (Test Prompt)"):
-            with gr.Row():
-                refresh_images_btn = gr.Button("Load Images from Folder")
-                image_selector = gr.Dropdown(
-                    label="Select Image",
-                    choices=[],
-                    interactive=True,
-                    allow_custom_value=True,
-                )
-            with gr.Row():
-                single_btn = gr.Button("Test Single Image", variant="primary")
-                export_single_btn = gr.DownloadButton("Export Image", variant="secondary")
-            single_result = gr.Image(label="Enhanced Result", type="filepath")
-            single_status = gr.Textbox(label="Status", interactive=False)
-
-        with gr.Tab("Batch Process"):
-            with gr.Row():
-                preview_btn = gr.Button("Preview Input Images")
-                process_btn = gr.Button(
-                    "Process All & Upload", variant="primary"
-                )
-                export_batch_btn = gr.DownloadButton("Export All as ZIP", variant="secondary")
-            preview_gallery = gr.Gallery(
-                label="Input Preview", columns=5, height=200
+        with gr.Sidebar(open=False, width=280):
+            gr.Markdown("### API Key")
+            api_key = gr.Textbox(
+                label="Gemini API Key",
+                type="password",
+                placeholder="Paste your key here",
+                info="Get one at aistudio.google.com",
             )
-            result_gallery = gr.Gallery(
-                label="Enhanced Results", columns=5, height=300
-            )
-            batch_status = gr.Textbox(label="Status", interactive=False)
 
-    auth_btn.click(authenticate_drive, outputs=[drive_status])
-    load_btn.click(load_folders, outputs=[input_folder, folder_msg])
-    refresh_images_btn.click(
-        list_images_in_folder,
-        inputs=[input_folder],
-        outputs=[image_selector, single_status],
-    )
-    preview_btn.click(
-        refresh_preview,
-        inputs=[input_folder],
-        outputs=[preview_gallery, batch_status],
-    )
+        with gr.Column(scale=1):
+            with gr.Tabs():
+                # --- Sequential (primary) ---
+                with gr.Tab("Sequential"):
+                    seq_input = gr.File(label="Upload", file_count="multiple", file_types=["image"])
+                    seq_prompt = gr.Textbox(label="Prompt", value=DEFAULT_PROMPT, lines=3)
+                    with gr.Row():
+                        seq_max_edge = gr.Slider(minimum=300, maximum=1500, value=OUTPUT_MAX_EDGE, step=100, label="Max Edge (px)")
+                        seq_grayscale = gr.Checkbox(label="Grayscale", value=OUTPUT_GRAYSCALE)
+                        seq_deskew = gr.Checkbox(label="Auto Deskew", value=True)
+                    with gr.Row():
+                        seq_btn = gr.Button("Process Sequentially", variant="primary")
+                        export_seq_btn = gr.DownloadButton("Export ZIP", variant="secondary")
+                    seq_gallery = gr.Gallery(label="Results", columns=4, height=260)
+                    seq_status = gr.Textbox(show_label=False, interactive=False, elem_classes=["status-text"])
+
+                # --- Single ---
+                with gr.Tab("Single"):
+                    single_input = gr.Image(label="Upload", type="filepath")
+                    prompt = gr.Textbox(label="Prompt", value=DEFAULT_PROMPT, lines=3)
+                    with gr.Row():
+                        max_edge = gr.Slider(minimum=300, maximum=1500, value=OUTPUT_MAX_EDGE, step=100, label="Max Edge (px)")
+                        grayscale = gr.Checkbox(label="Grayscale", value=OUTPUT_GRAYSCALE)
+                        deskew = gr.Checkbox(label="Auto Deskew", value=True)
+                    with gr.Row():
+                        single_btn = gr.Button("Enhance", variant="primary")
+                        export_single_btn = gr.DownloadButton("Download", variant="secondary")
+                    single_result = gr.Image(label="Result", type="filepath")
+                    single_status = gr.Textbox(show_label=False, interactive=False, elem_classes=["status-text"])
+
+                # --- Batch ---
+                with gr.Tab("Batch"):
+                    batch_input = gr.File(label="Upload", file_count="multiple", file_types=["image"])
+                    batch_prompt = gr.Textbox(label="Prompt", value=DEFAULT_PROMPT, lines=3)
+                    with gr.Row():
+                        batch_max_edge = gr.Slider(minimum=300, maximum=1500, value=OUTPUT_MAX_EDGE, step=100, label="Max Edge (px)")
+                        batch_grayscale = gr.Checkbox(label="Grayscale", value=OUTPUT_GRAYSCALE)
+                        batch_deskew = gr.Checkbox(label="Auto Deskew", value=True)
+                    with gr.Row():
+                        process_btn = gr.Button("Process All", variant="primary")
+                        export_batch_btn = gr.DownloadButton("Export ZIP", variant="secondary")
+                    result_gallery = gr.Gallery(label="Results", columns=4, height=260)
+                    batch_status = gr.Textbox(show_label=False, interactive=False, elem_classes=["status-text"])
+
+    # --- Events ---
     single_btn.click(
         process_single,
-        inputs=[input_folder, output_folder, image_selector, prompt, max_edge, grayscale, deskew],
+        inputs=[api_key, single_input, prompt, max_edge, grayscale, deskew],
         outputs=[single_result, single_status],
     )
-    process_btn.click(
-        process_batch,
-        inputs=[input_folder, output_folder, prompt, max_edge, grayscale, deskew],
-        outputs=[result_gallery, batch_status],
-    )
     export_single_btn.click(
-        export_single,
+        lambda path: path if path and os.path.exists(path) else None,
         inputs=[single_result],
         outputs=export_single_btn,
     )
-    export_batch_btn.click(
-        export_all_batch,
-        outputs=export_batch_btn,
+    process_btn.click(
+        process_batch,
+        inputs=[api_key, batch_input, batch_prompt, batch_max_edge, batch_grayscale, batch_deskew],
+        outputs=[result_gallery, batch_status],
     )
+    export_batch_btn.click(export_all_batch, outputs=export_batch_btn)
+    seq_btn.click(
+        process_sequential,
+        inputs=[api_key, seq_input, seq_prompt, seq_max_edge, seq_grayscale, seq_deskew],
+        outputs=[seq_gallery, seq_status],
+    )
+    export_seq_btn.click(export_all_batch, outputs=export_seq_btn)
 
 if __name__ == "__main__":
-    app.launch(server_name="0.0.0.0", server_port=7860, share=False)
+    app.launch(
+        server_name="0.0.0.0",
+        server_port=7860,
+        share=False,
+        theme=build_theme(),
+        css=load_css(),
+    )

@@ -1,0 +1,227 @@
+/* ============================================
+   Gemini Image Enhancer — Responsive UI
+   ============================================ */
+
+/* --- Layout --- */
+.gradio-container {
+    max-width: 100% !important;
+    width: 100% !important;
+    padding: 1.5rem 2rem 3rem 2rem !important;
+    box-sizing: border-box !important;
+}
+
+/* Responsive max-width with breathing room */
+@media (min-width: 1400px) {
+    .gradio-container {
+        max-width: 1200px !important;
+        margin: 0 auto !important;
+    }
+}
+@media (min-width: 1024px) and (max-width: 1399px) {
+    .gradio-container {
+        max-width: 100% !important;
+        padding: 1.5rem 3rem 3rem 3rem !important;
+    }
+}
+
+/* --- Header --- */
+.app-header {
+    text-align: center;
+    margin-bottom: 1.75rem;
+}
+.app-header h1 {
+    font-size: 1.35rem;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    margin: 0 0 0.25rem 0;
+    color: var(--color-accent);
+}
+.app-header p {
+    font-size: 0.82rem;
+    color: #6d6d6d;
+    margin: 0;
+}
+
+/* --- Sidebar --- */
+.sidebar {
+    border-right: 1px solid #e5e5e5 !important;
+    background: #fff !important;
+    box-shadow: 2px 0 24px rgba(0,0,0,0.03);
+}
+.sidebar .form {
+    padding: 1.5rem 1rem !important;
+}
+.sidebar h3 {
+    font-size: 0.7rem !important;
+    font-weight: 600 !important;
+    text-transform: uppercase !important;
+    letter-spacing: 0.08em !important;
+    color: #999 !important;
+    margin-bottom: 0.75rem !important;
+}
+
+/* --- Tabs --- */
+.tabs {
+    border: none !important;
+    background: transparent !important;
+}
+.tab-nav {
+    border-bottom: 1px solid #e5e5e5 !important;
+    gap: 0 !important;
+    padding: 0 !important;
+    margin-bottom: 1.25rem !important;
+    background: transparent !important;
+    flex-wrap: nowrap !important;
+}
+.tab-nav button {
+    border: none !important;
+    background: transparent !important;
+    font-size: 0.82rem !important;
+    font-weight: 500 !important;
+    color: #999 !important;
+    padding: 0.6rem 1rem !important;
+    border-radius: 0 !important;
+    position: relative !important;
+    transition: color 0.2s ease !important;
+}
+.tab-nav button:hover {
+    color: #555 !important;
+    background: transparent !important;
+}
+.tab-nav button.selected {
+    color: var(--color-accent) !important;
+    background: transparent !important;
+    font-weight: 600 !important;
+}
+.tab-nav button.selected::after {
+    content: '';
+    position: absolute;
+    bottom: -1px;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: var(--color-accent);
+    border-radius: 2px 2px 0 0;
+}
+
+/* --- Accordion / Settings --- */
+.details {
+    border: 1px solid #eaeaea !important;
+    border-radius: 10px !important;
+    background: #fafafa !important;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease !important;
+}
+.details:hover {
+    border-color: #ddd !important;
+}
+.details[open] {
+    border-color: #ddd !important;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.04) !important;
+}
+.summary {
+    font-size: 0.78rem !important;
+    font-weight: 500 !important;
+    color: #888 !important;
+    padding: 0.5rem 0.75rem !important;
+}
+
+/* --- Upload zones --- */
+.image-container,
+.file-container {
+    border: 2px dashed #ddd !important;
+    border-radius: 12px !important;
+    background: #fafafa !important;
+    transition: border-color 0.25s ease, background 0.25s ease !important;
+    min-height: 180px !important;
+}
+.image-container:hover,
+.file-container:hover {
+    border-color: #bbb !important;
+    background: #f5f5f5 !important;
+}
+
+/* --- Buttons --- */
+.btn-primary {
+    transition: all 0.2s ease !important;
+    box-shadow: 0 1px 3px rgba(122,33,35,0.15) !important;
+}
+.btn-primary:hover {
+    box-shadow: 0 2px 8px rgba(122,33,35,0.25) !important;
+    transform: translateY(-1px) !important;
+}
+.btn-primary:active {
+    transform: translateY(0) !important;
+    box-shadow: 0 1px 2px rgba(122,33,35,0.12) !important;
+}
+.btn-secondary {
+    transition: all 0.2s ease !important;
+}
+.btn-secondary:hover {
+    transform: translateY(-1px) !important;
+}
+
+/* --- Results Gallery — responsive columns --- */
+.gallery {
+    border-radius: 12px !important;
+}
+.gallery-item {
+    border-radius: 8px !important;
+    overflow: hidden !important;
+    transition: transform 0.2s ease, box-shadow 0.2s ease !important;
+}
+.gallery-item:hover {
+    transform: scale(1.02) !important;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.08) !important;
+}
+
+/* --- Image preview --- */
+.image-container img {
+    border-radius: 8px !important;
+}
+
+/* --- Slider --- */
+input[type="range"] {
+    accent-color: var(--color-accent) !important;
+}
+
+/* --- Status text --- */
+.status-text {
+    font-size: 0.82rem !important;
+    border: none !important;
+    background: transparent !important;
+    padding: 0.5rem 0 !important;
+}
+
+/* --- Checkbox --- */
+input[type="checkbox"] {
+    accent-color: var(--color-accent) !important;
+}
+
+/* --- Footer --- */
+footer {
+    display: none !important;
+}
+
+/* --- Scrollbar --- */
+::-webkit-scrollbar {
+    width: 6px;
+}
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+::-webkit-scrollbar-thumb {
+    background: #ccc;
+    border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+    background: #aaa;
+}
+
+/* --- Fade-in animation --- */
+@keyframes fadeUp {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+.image-container.animated {
+    animation: fadeUp 0.35s ease-out;
+}
