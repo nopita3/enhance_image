@@ -78,32 +78,85 @@ def process_single(api_key, image, prompt, max_edge, grayscale, deskew):
     return out_path, f"Done. Enhanced: {os.path.basename(image)}"
 
 
-def process_batch(api_key, images, prompt, max_edge, grayscale, deskew, progress=gr.Progress()):
+def submit_batch_job(api_key, images, prompt, max_edge, grayscale, deskew, progress=gr.Progress()):
     gemini = get_gemini(api_key)
     if not gemini:
-        return [], "Enter your Gemini API key in the sidebar."
+        return "Enter your Gemini API key in the sidebar.", "", ""
     if not images:
-        return [], "Upload images first."
+        return "Upload images first.", "", ""
 
     full_prompt = build_prompt(prompt, deskew)
     if not full_prompt.strip():
-        return [], "Enter an enhancement prompt."
+        return "Enter an enhancement prompt.", "", ""
 
     input_paths = [img for img in images]
-    total = len(input_paths)
 
     phase_labels = {
         "uploading": "Uploading images to Gemini",
         "submitting": "Submitting batch job",
-        "processing": "Waiting for batch processing",
-        "downloading": "Downloading results",
     }
 
-    def on_progress(current, total, phase="processing"):
+    def on_progress(current, total, phase="submitting"):
         label = phase_labels.get(phase, phase)
         progress(current / (total or 1), desc=f"{label} ({current}/{total})...")
 
-    results, batch_id = gemini.submit_batch(input_paths, full_prompt, on_progress)
+    try:
+        batch_id = gemini.submit_batch(input_paths, full_prompt, on_progress)
+    except Exception as e:
+        return f"Error submitting batch: {e}", "", ""
+
+    total = len(input_paths)
+    status = f"Batch submitted successfully! {total} images queued."
+    return status, batch_id, batch_id
+
+
+def check_batch_status(api_key, batch_id):
+    if not api_key or not api_key.strip():
+        return "Enter your Gemini API key in the sidebar."
+    if not batch_id or not batch_id.strip():
+        return "Enter a batch ID to check."
+
+    gemini = get_gemini(api_key)
+    if not gemini:
+        return "Enter your Gemini API key in the sidebar."
+
+    result = gemini.check_batch(batch_id.strip())
+    status = result["status"]
+    detail = result["state_detail"]
+
+    if status == "PROCESSING":
+        return f"Batch is still processing. State: {detail}. Check again later."
+    elif status == "SUCCEEDED":
+        return f"Batch completed! Click 'Retrieve Results' to download images."
+    elif status == "FAILED":
+        return f"Batch failed: {result['error_message']}"
+    elif status == "NOT_FOUND":
+        return f"Batch not found. Verify the ID is correct."
+    else:
+        return f"Error checking batch: {result['error_message']}"
+
+
+def retrieve_batch_results(api_key, batch_id, max_edge, grayscale, progress=gr.Progress()):
+    if not api_key or not api_key.strip():
+        return [], "Enter your Gemini API key in the sidebar."
+    if not batch_id or not batch_id.strip():
+        return [], "Enter a batch ID to retrieve."
+
+    gemini = get_gemini(api_key)
+    if not gemini:
+        return [], "Enter your Gemini API key in the sidebar."
+
+    def on_progress(current, total, phase="downloading"):
+        progress(current / (total or 1), desc=f"Downloading results ({current}/{total})...")
+
+    try:
+        results, summary = gemini.retrieve_batch(
+            batch_id.strip(), int(max_edge), grayscale, on_progress,
+        )
+    except FileNotFoundError as e:
+        return [], str(e)
+    except Exception as e:
+        return [], f"Error retrieving batch: {e}"
 
     os.makedirs(PERSIST_DIR, exist_ok=True)
 
@@ -111,7 +164,6 @@ def process_batch(api_key, images, prompt, max_edge, grayscale, deskew, progress
     for r in results:
         if not r["success"]:
             continue
-        r["data"], _ = postprocess_image(r["data"], int(max_edge), grayscale)
         basename = os.path.splitext(os.path.basename(r["input"]))[0]
         out_name = f"enhanced_{basename}{r['ext']}"
         out_path = os.path.join(PERSIST_DIR, out_name)
@@ -119,8 +171,10 @@ def process_batch(api_key, images, prompt, max_edge, grayscale, deskew, progress
             f.write(r["data"])
         gallery_paths.append(out_path)
 
-    summary = f"Batch ID: {batch_id} | Done. {len(gallery_paths)}/{total} enhanced."
-    return gallery_paths, summary
+    ok = len(gallery_paths)
+    total = len(results)
+    status = f"{summary} {ok}/{total} saved."
+    return gallery_paths, status
 
 
 MAX_RETRIES = 3
@@ -261,17 +315,36 @@ with gr.Blocks(title="Gemini Image Enhancer") as app:
 
                 # --- Batch ---
                 with gr.Tab("Batch"):
+                    gr.Markdown("### Submit Batch Job")
                     batch_input = gr.File(label="Upload", file_count="multiple", file_types=["image"])
                     batch_prompt = gr.Textbox(label="Prompt", value=DEFAULT_PROMPT, lines=3)
                     with gr.Row():
                         batch_max_edge = gr.Slider(minimum=300, maximum=1500, value=OUTPUT_MAX_EDGE, step=100, label="Max Edge (px)")
                         batch_grayscale = gr.Checkbox(label="Grayscale", value=OUTPUT_GRAYSCALE)
                         batch_deskew = gr.Checkbox(label="Auto Deskew", value=True)
+                    submit_btn = gr.Button("Submit Batch", variant="primary")
+                    batch_submit_status = gr.Textbox(label="Submission Status", interactive=False, elem_classes=["status-text"])
+                    batch_id_display = gr.Textbox(
+                        label="Batch ID",
+                        interactive=False,
+                        placeholder="Batch ID will appear here after submission",
+                    )
+
+                    gr.Markdown("---")
+
+                    gr.Markdown("### Retrieve Results")
+                    retrieve_batch_id = gr.Textbox(
+                        label="Batch ID",
+                        placeholder="Paste batch ID here, or use the ID from above",
+                        lines=1,
+                    )
                     with gr.Row():
-                        process_btn = gr.Button("Process All", variant="primary")
+                        check_btn = gr.Button("Check Status", variant="secondary")
+                        retrieve_btn = gr.Button("Retrieve Results", variant="primary")
+                    batch_retrieve_status = gr.Textbox(label="Status", interactive=False, elem_classes=["status-text"])
+                    with gr.Row():
                         export_batch_btn = gr.DownloadButton("Export ZIP", variant="secondary")
                     result_gallery = gr.Gallery(label="Results", columns=4, height=260)
-                    batch_status = gr.Textbox(show_label=False, interactive=False, elem_classes=["status-text"])
 
     # --- Events ---
     single_btn.click(
@@ -284,10 +357,20 @@ with gr.Blocks(title="Gemini Image Enhancer") as app:
         inputs=[single_result],
         outputs=export_single_btn,
     )
-    process_btn.click(
-        process_batch,
+    submit_btn.click(
+        submit_batch_job,
         inputs=[api_key, batch_input, batch_prompt, batch_max_edge, batch_grayscale, batch_deskew],
-        outputs=[result_gallery, batch_status],
+        outputs=[batch_submit_status, batch_id_display, retrieve_batch_id],
+    )
+    check_btn.click(
+        check_batch_status,
+        inputs=[api_key, retrieve_batch_id],
+        outputs=[batch_retrieve_status],
+    )
+    retrieve_btn.click(
+        retrieve_batch_results,
+        inputs=[api_key, retrieve_batch_id, batch_max_edge, batch_grayscale],
+        outputs=[result_gallery, batch_retrieve_status],
     )
     export_batch_btn.click(export_all_batch, outputs=export_batch_btn)
     seq_btn.click(

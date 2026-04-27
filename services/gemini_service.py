@@ -12,6 +12,8 @@ from google.genai import types
 
 mimetypes.init()
 
+BATCH_META_DIR = os.path.join(tempfile.gettempdir(), "gemini_enhancer_meta")
+
 
 def _guess_mime(path):
     _ext_map = {
@@ -128,42 +130,92 @@ class GeminiService:
         if progress_callback:
             progress_callback(total, total, phase="submitting")
 
-        # Phase 3: Poll until complete
-        print(f"[DEBUG] Phase 3: Polling batch job status...")
-        if progress_callback:
-            progress_callback(0, total, phase="processing")
+        # Save metadata for later retrieval
+        self._save_batch_meta(batch_id, uploaded_files, prompt)
 
-        poll_count = 0
-        while True:
-            batch_job = self.client.batches.get(name=batch_job.name)
-            status = batch_job.state.name if hasattr(batch_job.state, "name") else str(batch_job.state)
-            poll_count += 1
-            print(f"[DEBUG]   Poll #{poll_count}: status={status}")
+        # Clean up temp JSONL
+        try:
+            os.remove(jsonl_path)
+        except OSError:
+            pass
 
-            if status in ("JOB_SUCCEEDED", "SUCCEEDED"):
-                print(f"[DEBUG]   Batch job SUCCEEDED after {poll_count} polls")
-                break
-            if status in ("JOB_FAILED", "FAILED"):
-                error_msg = getattr(batch_job, "error", "Unknown batch error")
-                print(f"[DEBUG]   Batch job FAILED: {error_msg}")
-                raise RuntimeError(f"Batch job failed: {error_msg}")
+        return batch_id
 
-            if progress_callback:
-                progress_callback(poll_count, poll_count + 1, phase="processing")
+    def _save_batch_meta(self, batch_id, uploaded_files, prompt):
+        os.makedirs(BATCH_META_DIR, exist_ok=True)
+        file_map = {}
+        for i, uf in enumerate(uploaded_files):
+            custom_id = f"session_{i+1}"
+            file_map[custom_id] = uf["path"]
+        meta = {
+            "batch_id": batch_id,
+            "model": self.model,
+            "prompt": prompt,
+            "create_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "file_map": file_map,
+        }
+        safe_name = batch_id.replace("/", "_")
+        meta_path = os.path.join(BATCH_META_DIR, f"{safe_name}.json")
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+        print(f"[DEBUG]   Metadata saved to {meta_path}")
 
-            time.sleep(90)
+    def check_batch(self, batch_id):
+        try:
+            batch_job = self.client.batches.get(name=batch_id)
+        except Exception as e:
+            err_str = str(e)
+            if "404" in err_str or "not found" in err_str.lower():
+                return {"status": "NOT_FOUND", "state_detail": "", "error_message": err_str}
+            return {"status": "ERROR", "state_detail": "", "error_message": err_str}
 
-        # Phase 4: Download and parse results
-        print(f"[DEBUG] Phase 4: Downloading results...")
+        state = batch_job.state.name if hasattr(batch_job.state, "name") else str(batch_job.state)
+        print(f"[DEBUG] check_batch: {batch_id} state={state}")
+
+        if state in ("JOB_SUCCEEDED", "SUCCEEDED", "ACTIVE"):
+            return {"status": "SUCCEEDED", "state_detail": state, "error_message": ""}
+
+        if state in ("JOB_FAILED", "FAILED"):
+            error_msg = getattr(batch_job, "error", "Unknown batch error")
+            return {"status": "FAILED", "state_detail": state, "error_message": str(error_msg)}
+
+        return {"status": "PROCESSING", "state_detail": state, "error_message": ""}
+
+    def retrieve_batch(self, batch_id, max_edge=1200, grayscale=True, progress_callback=None):
+        safe_name = batch_id.replace("/", "_")
+        meta_path = os.path.join(BATCH_META_DIR, f"{safe_name}.json")
+        if not os.path.exists(meta_path):
+            raise FileNotFoundError(
+                f"No local metadata found for batch {batch_id}. "
+                "Results can only be retrieved from the same session that submitted the job."
+            )
+
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+
+        file_map = meta["file_map"]
+        total = len(file_map)
+
+        # Verify batch is complete
+        status_info = self.check_batch(batch_id)
+        if status_info["status"] != "SUCCEEDED":
+            return [], f"Batch status: {status_info['status']} — {status_info['state_detail']}"
+
+        # Download results
+        batch_job = self.client.batches.get(name=batch_id)
+        print(f"[DEBUG] retrieve_batch: downloading results for {batch_id}")
         if progress_callback:
             progress_callback(0, total, phase="downloading")
 
-        print(f"[DEBUG]   output_file={batch_job.output_file}")
-        result_file = self.client.files.download(file=batch_job.output_file)
+        output_file = getattr(batch_job, "output_file", None) or getattr(batch_job, "dest", None)
+        if output_file is None:
+            return [], "No output file found for this batch job."
+
+        result_file = self.client.files.download(file=output_file)
         result_text = result_file.decode("utf-8") if isinstance(result_file, bytes) else result_file.text
         print(f"[DEBUG]   Downloaded result: {len(result_text)} bytes")
 
-        # Parse OpenAI chat/completions batch responses
+        # Parse results
         results_map = {}
         for line in result_text.strip().split("\n"):
             if not line:
@@ -173,29 +225,25 @@ class GeminiService:
         print(f"[DEBUG]   Parsed {len(results_map)} result entries")
 
         results = []
-        for i, uf in enumerate(uploaded_files):
-            custom_id = f"session_{i+1}"
+        for custom_id in sorted(file_map.keys(), key=lambda x: int(x.split("_")[1])):
+            input_path = file_map[custom_id]
             entry = results_map.get(custom_id)
 
             if not entry:
                 print(f"[DEBUG]   MISSING result for {custom_id}")
-                results.append({"input": uf["path"], "error": "No result in batch output", "success": False})
+                results.append({"input": input_path, "error": "No result in batch output", "success": False})
                 continue
 
             try:
-                # Check for request-level error
                 if "error" in entry:
-                    print(f"[DEBUG]   ERROR for {custom_id}: {entry['error']}")
-                    results.append({"input": uf["path"], "error": str(entry["error"]), "success": False})
+                    results.append({"input": input_path, "error": str(entry["error"]), "success": False})
                     continue
 
                 response = entry.get("response", {})
                 if "error" in response:
-                    print(f"[DEBUG]   ERROR in response for {custom_id}: {response['error']}")
-                    results.append({"input": uf["path"], "error": str(response["error"]), "success": False})
+                    results.append({"input": input_path, "error": str(response["error"]), "success": False})
                     continue
 
-                # OpenAI chat/completions response: choices[].message.content
                 choices = response.get("choices", [])
                 image_data = None
                 mime_type = None
@@ -219,28 +267,34 @@ class GeminiService:
                         image_data = base64.b64decode(b64)
 
                 if image_data:
+                    image_data, mime_type = postprocess_image(image_data, max_edge, grayscale)
                     ext = _mime_to_ext(mime_type)
                     print(f"[DEBUG]   OK {custom_id}: {len(image_data)} bytes, {mime_type}")
-                    results.append({"input": uf["path"], "data": image_data, "ext": ext, "success": True})
+                    results.append({"input": input_path, "data": image_data, "ext": ext, "success": True})
                 else:
                     print(f"[DEBUG]   NO IMAGE in response for {custom_id}")
-                    results.append({"input": uf["path"], "error": "No image in response", "success": False})
+                    results.append({"input": input_path, "error": "No image in response", "success": False})
             except Exception as e:
                 print(f"[DEBUG]   PARSE ERROR for {custom_id}: {e}")
-                results.append({"input": uf["path"], "error": str(e), "success": False})
+                results.append({"input": input_path, "error": str(e), "success": False})
 
             if progress_callback:
-                progress_callback(i + 1, total, phase="downloading")
+                idx = int(custom_id.split("_")[1])
+                progress_callback(idx, total, phase="downloading")
 
-        print(f"[DEBUG] Done: {sum(1 for r in results if r['success'])}/{total} successful")
+        ok = sum(1 for r in results if r["success"])
+        print(f"[DEBUG] retrieve_batch done: {ok}/{total} successful")
+        summary = f"Batch {batch_id}: {ok}/{total} images retrieved."
+        return results, summary
 
-        # Clean up temp JSONL
-        try:
-            os.remove(jsonl_path)
-        except OSError:
-            pass
 
-        return results, batch_id
+def load_batch_meta(batch_id):
+    safe_name = batch_id.replace("/", "_")
+    meta_path = os.path.join(BATCH_META_DIR, f"{safe_name}.json")
+    if not os.path.exists(meta_path):
+        return None
+    with open(meta_path, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
 def _mime_to_ext(mime_type):
