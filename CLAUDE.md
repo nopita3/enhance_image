@@ -4,86 +4,85 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-A local Gradio app that enhances images using Google Gemini. Downloads images from Google Drive, sends them to Gemini for AI enhancement, and uploads results back to Google Drive. Designed for academic publication image processing (noise removal, sharpening, deskewing).
+A Gradio web app that enhances images using Google Gemini AI. Users upload images, select enhancement prompts, and download results. Designed for academic publication image processing (noise removal, sharpening, deskewing). No Google Drive integration — local file upload/download only.
 
 ## Architecture
 
 ```
 app.py                  # Gradio UI + all event handlers + orchestration
-config.py               # Loads .env into module-level constants
+config.py               # Loads .env into module-level constants + prompt library
 services/
-  drive_service.py      # Google Drive API v3 wrapper (auth, CRUD)
-  gemini_service.py     # Gemini API wrapper (single + sequential batch enhancement + postprocessing)
+  gemini_service.py     # Gemini API wrapper (single, batch, parallel enhancement)
+statics/
+  style.css             # Custom CSS theme
+  theme.py              # Gradio theme builder
 ```
 
-**Data flow**: Google Drive (input folder) → download to temp dir → Gemini API → postprocess (resize/grayscale) → save to temp dir → upload to Google Drive (output folder)
+**Data flow**: User upload → temp dir (`/tmp/gemini_enhancer/`) → Gemini API → postprocess (grayscale only) → save to temp dir → display in Gallery → user exports via ZIP download. All temp files are deleted on app exit (`atexit` + `SIGTERM`).
 
 ## Detailed Module Descriptions
 
 ### `app.py` — Gradio UI & Orchestration (port 7860)
 
-Two tabs: **Single Image** (test a prompt on one image) and **Batch Process** (process all images in a folder sequentially).
+Three tabs: **Sequential** (parallel processing with configurable workers), **Single** (one image at a time), **Batch** (async submit via Gemini Batch API, retrieve later).
 
 **Functions:**
-- `authenticate_drive()` — triggers OAuth flow, returns status string
-- `load_folders()` — lists Drive folders, populates dropdown choices
-- `list_images_in_folder(folder_id)` — lists images in a folder, populates image selector dropdown
+- `get_gemini(api_key, model)` — creates GeminiService instance
 - `build_prompt(base_prompt, deskew)` — appends deskew suffix if enabled and not already in prompt
-- `process_single(input_folder, output_folder_id, selected_image, prompt, max_edge, grayscale, deskew)` — downloads one image from Drive → Gemini enhance → postprocess → save to `/tmp/gemini_enhancer/` → upload to Drive → returns file path for Gradio display
-- `process_batch(input_folder, output_folder_id, prompt, max_edge, grayscale, deskew, progress)` — downloads all images → calls `gemini.batch_enhance()` (sequential, one API call per image) → postprocess each → save + upload each → returns gallery paths + summary
-- `refresh_preview(input_folder, progress)` — downloads up to 20 images from Drive for preview gallery
-- `export_single(image_path)` — returns file path for Gradio download button
-- `export_all_batch()` — zips all `enhanced_*` files from `/tmp/gemini_enhancer/` into `export_all.zip`
+- `validate_files(file_paths)` — checks file extensions and size (max 20MB)
+- `on_preset_select(preset_name)` — fills prompt textbox from PROMPT_LIBRARY
+- `clear_cache()` — deletes all files in PERSIST_DIR and BATCH_META_DIR
+- `cleanup_on_exit()` — registered via `atexit` and `SIGTERM` to clean temp dirs on shutdown
+- `process_single(api_key, image, prompt, grayscale, deskew, model)` — enhance one image, returns `(enhanced_path, original_path, status)`
+- `process_sequential(api_key, images, prompt, grayscale, deskew, workers, model, progress)` — parallel enhance via `ThreadPoolExecutor`, returns `(gallery_paths, original_paths, summary)`
+- `submit_batch_job(api_key, images, prompt, grayscale, deskew, model, progress)` — submits to Gemini Batch API, returns `(status, batch_id, batch_id)`
+- `check_batch_status(api_key, batch_id, model)` — queries batch job status
+- `retrieve_batch_results(api_key, batch_id, grayscale, model, progress)` — downloads completed batch results
+- `export_all_batch()` — zips all `enhanced_*` files into `export_all.zip`
 
-**UI controls:** Input/Output folder ID textboxes, enhancement prompt textbox, max-edge slider (600–3000px), grayscale checkbox, deskew checkbox, Connect/Load buttons, image selector dropdown.
+**UI controls (sidebar):** API key textbox, model selector dropdown, Clear Cache button.
 
-**Gradio event wiring** is at the bottom of the file (lines ~296–326). All button clicks map inputs → function → outputs.
+**UI controls (per tab):** Prompt preset dropdown + editable prompt textbox, grayscale checkbox, deskew checkbox. Sequential tab has a workers slider (1–5). Batch tab has submit/check/retrieve sections.
 
-### `config.py` — Environment Config
+### `config.py` — Environment Config + Prompt Library
 
 Loads `.env` via `python-dotenv` at import time. Exposes:
-- `GEMINI_API_KEY` — required, no default
-- `GEMINI_MODEL` — default `"gemini-2.0-flash-exp"`
-- `INPUT_FOLDER_ID`, `OUTPUT_FOLDER_ID` — default empty
-- `DEFAULT_PROMPT` — long academic enhancement prompt string
-- `OUTPUT_MAX_EDGE` — default `1200` (pixels)
+- `GEMINI_MODEL` — default `"gemini-3.1-flash-image-preview"`
+- `DEFAULT_PROMPT` — academic enhancement prompt string
 - `OUTPUT_GRAYSCALE` — default `True`
-
-### `services/drive_service.py` — DriveService class
-
-**Auth:** OAuth2 desktop flow using `credentials.json` → saves `token.json`. Auto-refreshes expired tokens. Scope: full Drive access.
-
-**Methods:**
-- `authenticate()` — loads/refreshes/creates OAuth credentials, builds Drive v3 service
-- `is_authenticated()` — checks if service object exists
-- `list_folders()` — queries folders (non-trashed), returns `[{id, name}]`, max 100
-- `list_images(folder_id)` — queries image files in a folder, returns `[{id, name, mimeType}]`, max 500
-- `download_file(file_id, dest_path)` — streams file to local path via `MediaIoBaseDownload`
-- `upload_file(file_path, folder_id, name=None)` — uploads to Drive folder, resumable, returns `{id, webViewLink}`
+- `PROMPT_LIBRARY` — dict of preset prompts: Academic Publication, Line Graph / Chart, Microscopy / Cell Photo, Old Document Scan, Photo Enhancement
 
 ### `services/gemini_service.py` — GeminiService class + helpers
 
 **GeminiService:**
-- `enhance_image(image_path, prompt)` — uploads file to Gemini, calls `generate_content` with `IMAGE+TEXT` modalities, returns `(image_bytes, mime_type)` or `(None, None)`
-- `batch_enhance(image_paths, prompt, progress_callback=None)` — **sequential loop**, calls `enhance_image` per image, collects results as `[{input, data, ext, success}]`, reports progress via callback
+- `enhance_image(image_path, prompt)` — uploads file to Gemini, calls `generate_content` with `IMAGE+TEXT` modalities and `image_size="512"`, returns `(image_bytes, mime_type)` or `(None, None)`
+- `submit_batch(image_paths, prompt, progress_callback)` — uploads images, builds JSONL (OpenAI format), creates Gemini batch job, saves metadata to `BATCH_META_DIR`, returns `batch_id`
+- `check_batch(batch_id)` — queries batch job status, returns `{status, state_detail, error_message}`
+- `retrieve_batch(batch_id, grayscale, progress_callback)` — loads metadata, verifies completion, downloads and parses results, applies postprocess, returns `(results, summary)`
+- `_save_batch_meta(batch_id, uploaded_files, prompt)` — saves batch metadata JSON for later retrieval
 
 **Standalone helpers:**
+- `load_batch_meta(batch_id)` — reads batch metadata JSON, returns dict or None
 - `_mime_to_ext(mime_type)` — maps `"image/png"` → `.png`, `"image/jpeg"` → `.jpg`, `"image/webp"` → `.webp`, default `.png`
-- `postprocess_image(image_data, max_edge, grayscale)` — resizes so longest edge = `max_edge` (LANCZOS), optional grayscale conversion, outputs PNG (grayscale) or JPEG (color)
+- `postprocess_image(image_data, grayscale)` — optional grayscale conversion only (no resize), outputs PNG (grayscale) or JPEG (color)
 
 ## Key Behaviors
 
-- **Batch is sequential**: each image gets its own Gemini API call (one upload + one generate_content per image). No parallelism or multi-image sessions.
-- **Temp files**: all processing uses temp dirs (`/tmp/gemini_enhancer/` for results, separate temp dirs for downloads). Input temp dirs are cleaned up after processing.
+- **Sequential mode is parallel**: uses `ThreadPoolExecutor` with configurable workers (1–5). Each image gets its own Gemini API call with retry logic for 429 (rate limit), 503, 504 errors.
+- **Batch mode is async submit-then-retrieve**: submit returns a batch ID immediately (no polling). User checks status later and retrieves results when done. Metadata is saved locally to map results back to filenames.
+- **Temp files**: all processing uses `/tmp/gemini_enhancer/` (results) and `/tmp/gemini_enhancer_meta/` (batch metadata). Both are cleaned up on app exit via `atexit` and `SIGTERM` handler.
+- **No resize**: output images keep full resolution from Gemini API (configured via `ImageConfig(image_size="512")`). `postprocess_image` only handles grayscale conversion.
 - **Deskew**: appends a text instruction to the prompt rather than doing image-level rotation. Only appended if not already present in the prompt.
-- **Postprocessing**: always resizes to `max_edge` and optionally converts to grayscale before saving/uploading.
+- **File validation**: checks file extensions and size (max 20MB) before processing.
+- **Error handling**: catches 429 rate limits with exponential backoff, 503/504 server errors with retry, and displays per-image errors in status text.
+- **Before/after comparison**: Single tab shows original and enhanced side-by-side. Sequential tab has separate Original and Enhanced galleries.
 
 ## Tech Stack
 
 - **UI**: Gradio (`app.py`, port 7860)
-- **AI**: `google-genai` SDK with Gemini 2.0 Flash (image output mode)
-- **Storage**: Google Drive API v3 (OAuth2 desktop flow)
+- **AI**: `google-genai` SDK with Gemini (image output mode, `image_size="512"`)
 - **Config**: `python-dotenv` via `.env`
+- **Parallelism**: `concurrent.futures.ThreadPoolExecutor` for sequential mode
 
 ## Setup
 
@@ -93,8 +92,6 @@ source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env  # fill in GEMINI_API_KEY
 ```
-
-Place Google OAuth credentials as `credentials.json` in project root (from Google Cloud Console → Desktop OAuth client).
 
 ## Run
 
@@ -109,14 +106,10 @@ Opens Gradio at http://localhost:7860.
 | Variable | Default | Purpose |
 |---|---|---|
 | `GEMINI_API_KEY` | (none) | Google AI Studio API key |
-| `GEMINI_MODEL` | `gemini-2.0-flash-exp` | Gemini model name |
-| `INPUT_FOLDER_ID` | (empty) | Default input Drive folder ID |
-| `OUTPUT_FOLDER_ID` | (empty) | Default output Drive folder ID |
+| `GEMINI_MODEL` | `gemini-3.1-flash-image-preview` | Gemini model name |
 | `DEFAULT_PROMPT` | academic prompt | Default enhancement instructions |
-| `OUTPUT_MAX_EDGE` | `1200` | Max pixel dimension for output |
 | `OUTPUT_GRAYSCALE` | `true` | Convert output to grayscale |
 
 ## Key Files (not committed)
 
-- `credentials.json` — Google OAuth client secrets (from Cloud Console)
-- `token.json` — Auto-generated OAuth token after first auth
+- `.env` — API keys and configuration
