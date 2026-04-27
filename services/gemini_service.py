@@ -54,6 +54,7 @@ class GeminiService:
             contents=[uploaded_file, prompt],
             config=types.GenerateContentConfig(
                 response_modalities=["IMAGE", "TEXT"],
+                image_config=types.ImageConfig(image_size="512"),
             ),
         )
 
