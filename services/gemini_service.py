@@ -9,10 +9,14 @@ import time
 from PIL import Image
 from google import genai
 from google.genai import types
+from google.genai.errors import ServerError
 
 mimetypes.init()
 
 BATCH_META_DIR = os.path.join(tempfile.gettempdir(), "gemini_enhancer_meta")
+MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB Gemini limit
+MAX_RETRIES = 3
+RETRY_BASE_DELAY = 10
 
 
 def _guess_mime(path):
@@ -39,6 +43,10 @@ class GeminiService:
         self.model = model
 
     def enhance_image(self, image_path, prompt):
+        size = os.path.getsize(image_path)
+        if size > MAX_FILE_SIZE:
+            raise ValueError(f"File too large: {size // 1024 // 1024}MB (max 20MB)")
+
         uploaded_file = self.client.files.upload(file=image_path, config={"mime_type": _guess_mime(image_path)})
 
         response = self.client.models.generate_content(
@@ -59,17 +67,16 @@ class GeminiService:
     def submit_batch(self, image_paths, prompt, progress_callback=None):
         total = len(image_paths)
         uploaded_files = []
-        print(f"[DEBUG] submit_batch called: {total} images, model={self.model}")
 
         # Phase 1: Upload images to Gemini file storage
-        print(f"[DEBUG] Phase 1: Uploading {total} images to Gemini file storage...")
         if progress_callback:
             progress_callback(0, total, phase="uploading")
 
         for i, image_path in enumerate(image_paths):
-            print(f"[DEBUG]   Uploading [{i+1}/{total}]: {os.path.basename(image_path)}")
+            size = os.path.getsize(image_path)
+            if size > MAX_FILE_SIZE:
+                raise ValueError(f"File too large: {os.path.basename(image_path)} ({size // 1024 // 1024}MB, max 20MB)")
             uploaded = self.client.files.upload(file=image_path, config={"mime_type": _guess_mime(image_path)})
-            print(f"[DEBUG]   -> uri={uploaded.uri}, mime={uploaded.mime_type}")
             uploaded_files.append({
                 "path": image_path,
                 "file_uri": uploaded.uri,
@@ -79,7 +86,6 @@ class GeminiService:
                 progress_callback(i + 1, total, phase="uploading")
 
         # Phase 2: Build JSONL (OpenAI /v1/chat/completions format) and submit batch job
-        print(f"[DEBUG] Phase 2: Building JSONL (OpenAI format) with {total} requests...")
         if progress_callback:
             progress_callback(0, total, phase="submitting")
 
@@ -113,27 +119,20 @@ class GeminiService:
         with open(jsonl_path, "w", encoding="utf-8") as f:
             for req in batch_requests:
                 f.write(json.dumps(req) + "\n")
-        print(f"[DEBUG]   JSONL written to {jsonl_path} ({len(batch_requests)} entries)")
 
-        print(f"[DEBUG]   Uploading JSONL file to Gemini...")
         batch_file = self.client.files.upload(file=jsonl_path, config={"mime_type": "application/jsonl"})
-        print(f"[DEBUG]   JSONL uploaded: name={batch_file.name}")
 
-        print(f"[DEBUG]   Creating batch job with model={self.model}...")
         batch_job = self.client.batches.create(
             model=f"models/{self.model}",
             src=batch_file.name,
         )
         batch_id = batch_job.name
-        print(f"[DEBUG]   Batch job created: ID={batch_id}, state={batch_job.state}")
 
         if progress_callback:
             progress_callback(total, total, phase="submitting")
 
-        # Save metadata for later retrieval
         self._save_batch_meta(batch_id, uploaded_files, prompt)
 
-        # Clean up temp JSONL
         try:
             os.remove(jsonl_path)
         except OSError:
@@ -158,7 +157,6 @@ class GeminiService:
         meta_path = os.path.join(BATCH_META_DIR, f"{safe_name}.json")
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
-        print(f"[DEBUG]   Metadata saved to {meta_path}")
 
     def check_batch(self, batch_id):
         try:
@@ -170,7 +168,6 @@ class GeminiService:
             return {"status": "ERROR", "state_detail": "", "error_message": err_str}
 
         state = batch_job.state.name if hasattr(batch_job.state, "name") else str(batch_job.state)
-        print(f"[DEBUG] check_batch: {batch_id} state={state}")
 
         if state in ("JOB_SUCCEEDED", "SUCCEEDED", "ACTIVE"):
             return {"status": "SUCCEEDED", "state_detail": state, "error_message": ""}
@@ -181,7 +178,7 @@ class GeminiService:
 
         return {"status": "PROCESSING", "state_detail": state, "error_message": ""}
 
-    def retrieve_batch(self, batch_id, max_edge=1200, grayscale=True, progress_callback=None):
+    def retrieve_batch(self, batch_id, grayscale=True, progress_callback=None):
         safe_name = batch_id.replace("/", "_")
         meta_path = os.path.join(BATCH_META_DIR, f"{safe_name}.json")
         if not os.path.exists(meta_path):
@@ -196,14 +193,11 @@ class GeminiService:
         file_map = meta["file_map"]
         total = len(file_map)
 
-        # Verify batch is complete
         status_info = self.check_batch(batch_id)
         if status_info["status"] != "SUCCEEDED":
             return [], f"Batch status: {status_info['status']} — {status_info['state_detail']}"
 
-        # Download results
         batch_job = self.client.batches.get(name=batch_id)
-        print(f"[DEBUG] retrieve_batch: downloading results for {batch_id}")
         if progress_callback:
             progress_callback(0, total, phase="downloading")
 
@@ -213,16 +207,13 @@ class GeminiService:
 
         result_file = self.client.files.download(file=output_file)
         result_text = result_file.decode("utf-8") if isinstance(result_file, bytes) else result_file.text
-        print(f"[DEBUG]   Downloaded result: {len(result_text)} bytes")
 
-        # Parse results
         results_map = {}
         for line in result_text.strip().split("\n"):
             if not line:
                 continue
             entry = json.loads(line)
             results_map[entry.get("custom_id", "")] = entry
-        print(f"[DEBUG]   Parsed {len(results_map)} result entries")
 
         results = []
         for custom_id in sorted(file_map.keys(), key=lambda x: int(x.split("_")[1])):
@@ -230,7 +221,6 @@ class GeminiService:
             entry = results_map.get(custom_id)
 
             if not entry:
-                print(f"[DEBUG]   MISSING result for {custom_id}")
                 results.append({"input": input_path, "error": "No result in batch output", "success": False})
                 continue
 
@@ -267,15 +257,12 @@ class GeminiService:
                         image_data = base64.b64decode(b64)
 
                 if image_data:
-                    image_data, mime_type = postprocess_image(image_data, max_edge, grayscale)
+                    image_data, mime_type = postprocess_image(image_data, grayscale)
                     ext = _mime_to_ext(mime_type)
-                    print(f"[DEBUG]   OK {custom_id}: {len(image_data)} bytes, {mime_type}")
                     results.append({"input": input_path, "data": image_data, "ext": ext, "success": True})
                 else:
-                    print(f"[DEBUG]   NO IMAGE in response for {custom_id}")
                     results.append({"input": input_path, "error": "No image in response", "success": False})
             except Exception as e:
-                print(f"[DEBUG]   PARSE ERROR for {custom_id}: {e}")
                 results.append({"input": input_path, "error": str(e), "success": False})
 
             if progress_callback:
@@ -283,7 +270,6 @@ class GeminiService:
                 progress_callback(idx, total, phase="downloading")
 
         ok = sum(1 for r in results if r["success"])
-        print(f"[DEBUG] retrieve_batch done: {ok}/{total} successful")
         summary = f"Batch {batch_id}: {ok}/{total} images retrieved."
         return results, summary
 
@@ -306,19 +292,11 @@ def _mime_to_ext(mime_type):
     return mapping.get(mime_type, ".png")
 
 
-def postprocess_image(image_data, max_edge, grayscale):
+def postprocess_image(image_data, grayscale):
     img = Image.open(io.BytesIO(image_data))
 
     if grayscale:
         img = img.convert("L")
-
-    w, h = img.size
-    longest = max(w, h)
-    if longest > 0 and longest != max_edge:
-        scale = max_edge / longest
-        new_w = int(w * scale)
-        new_h = int(h * scale)
-        img = img.resize((new_w, new_h), Image.LANCZOS)
 
     buf = io.BytesIO()
     fmt = "PNG" if grayscale else "JPEG"

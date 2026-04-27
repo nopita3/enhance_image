@@ -1,8 +1,12 @@
+import atexit
 import os
 import shutil
+import signal
 import tempfile
+import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import gradio as gr
 from google.genai.errors import ServerError
@@ -11,16 +15,39 @@ from statics.theme import build_theme
 from config import (
     DEFAULT_PROMPT,
     GEMINI_MODEL,
-    OUTPUT_MAX_EDGE,
     OUTPUT_GRAYSCALE,
+    PROMPT_LIBRARY,
 )
-from services.gemini_service import GeminiService, postprocess_image, _mime_to_ext
+from services.gemini_service import (
+    GeminiService,
+    BATCH_META_DIR,
+    postprocess_image,
+    _mime_to_ext,
+)
 
 DESkew_SUFFIX = " Correct any skew or tilt to make the image perfectly aligned and straight."
 
+STATIC_DIR = os.path.join(os.path.dirname(__file__), "statics")
 PERSIST_DIR = os.path.join(tempfile.gettempdir(), "gemini_enhancer")
 
-STATIC_DIR = os.path.join(os.path.dirname(__file__), "statics")
+
+def cleanup_on_exit():
+    for d in (PERSIST_DIR, BATCH_META_DIR):
+        if os.path.isdir(d):
+            shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(cleanup_on_exit)
+signal.signal(signal.SIGTERM, lambda *_: (cleanup_on_exit(), os._exit(0)))
+
+MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif"}
+
+MODEL_OPTIONS = [
+    "gemini-3.1-flash-image-preview",
+    "gemini-2.0-flash-exp",
+    "gemini-2.5-flash-preview-05-20",
+]
 
 
 def load_css():
@@ -31,10 +58,10 @@ def load_css():
     return ""
 
 
-def get_gemini(api_key):
+def get_gemini(api_key, model=None):
     if not api_key or not api_key.strip():
         return None
-    return GeminiService(api_key=api_key, model=GEMINI_MODEL)
+    return GeminiService(api_key=api_key, model=model or GEMINI_MODEL)
 
 
 def build_prompt(base_prompt, deskew):
@@ -44,28 +71,73 @@ def build_prompt(base_prompt, deskew):
     return prompt
 
 
+def validate_files(file_paths):
+    errors = []
+    valid = []
+    for f in file_paths:
+        ext = os.path.splitext(f)[1].lower()
+        if ext not in ALLOWED_EXTENSIONS:
+            errors.append(f"{os.path.basename(f)}: unsupported format ({ext})")
+            continue
+        size = os.path.getsize(f)
+        if size > MAX_FILE_SIZE:
+            errors.append(f"{os.path.basename(f)}: too large ({size // 1024 // 1024}MB, max 20MB)")
+            continue
+        valid.append(f)
+    return valid, errors
+
+
+def on_preset_select(preset_name):
+    prompt = PROMPT_LIBRARY.get(preset_name, DEFAULT_PROMPT)
+    return prompt
+
+
+def clear_cache():
+    cleared = 0
+    freed = 0
+    for d in (PERSIST_DIR, BATCH_META_DIR):
+        if not os.path.isdir(d):
+            continue
+        for f in os.listdir(d):
+            fp = os.path.join(d, f)
+            if os.path.isfile(fp):
+                freed += os.path.getsize(fp)
+                os.remove(fp)
+                cleared += 1
+    mb = freed / (1024 * 1024)
+    return f"Cleared {cleared} files, freed {mb:.1f} MB"
+
+
 # --- Processing functions ---
 
-def process_single(api_key, image, prompt, max_edge, grayscale, deskew):
-    gemini = get_gemini(api_key)
+def process_single(api_key, image, prompt, grayscale, deskew, model=None):
+    gemini = get_gemini(api_key, model)
     if not gemini:
-        return None, "Enter your Gemini API key in the sidebar."
+        return None, None, "Enter your Gemini API key in the sidebar."
     if not image:
-        return None, "Upload an image first."
+        return None, None, "Upload an image first."
+
+    valid, errors = validate_files([image])
+    if errors:
+        return None, image, errors[0]
 
     full_prompt = build_prompt(prompt, deskew)
     if not full_prompt.strip():
-        return None, "Enter an enhancement prompt."
+        return None, None, "Enter an enhancement prompt."
 
     try:
         image_data, mime_type = gemini.enhance_image(image, full_prompt)
+    except ServerError as e:
+        if e.code == 429:
+            return None, image, "Rate limited by API. Wait a moment and try again."
+        return None, image, f"Gemini server error ({e.code}): {e}"
     except Exception as e:
-        return None, f"Gemini error: {e}"
+        return None, image, f"Gemini error: {e}"
 
     if not image_data:
-        return None, "Gemini returned no image. Try a different prompt."
+        return None, image, "Gemini returned no image. Try a different prompt."
 
-    image_data, mime_type = postprocess_image(image_data, int(max_edge), grayscale)
+    image_data, mime_type = postprocess_image(image_data, grayscale)
 
     ext = _mime_to_ext(mime_type)
     basename = os.path.splitext(os.path.basename(image))[0]
@@ -75,11 +147,11 @@ def process_single(api_key, image, prompt, max_edge, grayscale, deskew):
     with open(out_path, "wb") as f:
         f.write(image_data)
 
-    return out_path, f"Done. Enhanced: {os.path.basename(image)}"
+    return out_path, image, f"Done. Enhanced: {os.path.basename(image)}"
 
 
-def submit_batch_job(api_key, images, prompt, max_edge, grayscale, deskew, progress=gr.Progress()):
-    gemini = get_gemini(api_key)
+def submit_batch_job(api_key, images, prompt, grayscale, deskew, model=None, progress=gr.Progress()):
+    gemini = get_gemini(api_key, model)
     if not gemini:
         return "Enter your Gemini API key in the sidebar.", "", ""
     if not images:
@@ -89,7 +161,11 @@ def submit_batch_job(api_key, images, prompt, max_edge, grayscale, deskew, progr
     if not full_prompt.strip():
         return "Enter an enhancement prompt.", "", ""
 
-    input_paths = [img for img in images]
+    valid, errors = validate_files(images)
+    if errors:
+        return f"Invalid files: {'; '.join(errors)}", "", ""
+    if not valid:
+        return "No valid images to process.", "", ""
 
     phase_labels = {
         "uploading": "Uploading images to Gemini",
@@ -101,22 +177,22 @@ def submit_batch_job(api_key, images, prompt, max_edge, grayscale, deskew, progr
         progress(current / (total or 1), desc=f"{label} ({current}/{total})...")
 
     try:
-        batch_id = gemini.submit_batch(input_paths, full_prompt, on_progress)
+        batch_id = gemini.submit_batch(valid, full_prompt, on_progress)
     except Exception as e:
         return f"Error submitting batch: {e}", "", ""
 
-    total = len(input_paths)
+    total = len(valid)
     status = f"Batch submitted successfully! {total} images queued."
     return status, batch_id, batch_id
 
 
-def check_batch_status(api_key, batch_id):
+def check_batch_status(api_key, batch_id, model=None):
     if not api_key or not api_key.strip():
         return "Enter your Gemini API key in the sidebar."
     if not batch_id or not batch_id.strip():
         return "Enter a batch ID to check."
 
-    gemini = get_gemini(api_key)
+    gemini = get_gemini(api_key, model)
     if not gemini:
         return "Enter your Gemini API key in the sidebar."
 
@@ -127,22 +203,22 @@ def check_batch_status(api_key, batch_id):
     if status == "PROCESSING":
         return f"Batch is still processing. State: {detail}. Check again later."
     elif status == "SUCCEEDED":
-        return f"Batch completed! Click 'Retrieve Results' to download images."
+        return "Batch completed! Click 'Retrieve Results' to download images."
     elif status == "FAILED":
         return f"Batch failed: {result['error_message']}"
     elif status == "NOT_FOUND":
-        return f"Batch not found. Verify the ID is correct."
+        return "Batch not found. Verify the ID is correct."
     else:
         return f"Error checking batch: {result['error_message']}"
 
 
-def retrieve_batch_results(api_key, batch_id, max_edge, grayscale, progress=gr.Progress()):
+def retrieve_batch_results(api_key, batch_id, grayscale, model=None, progress=gr.Progress()):
     if not api_key or not api_key.strip():
         return [], "Enter your Gemini API key in the sidebar."
     if not batch_id or not batch_id.strip():
         return [], "Enter a batch ID to retrieve."
 
-    gemini = get_gemini(api_key)
+    gemini = get_gemini(api_key, model)
     if not gemini:
         return [], "Enter your Gemini API key in the sidebar."
 
@@ -151,7 +227,7 @@ def retrieve_batch_results(api_key, batch_id, max_edge, grayscale, progress=gr.P
 
     try:
         results, summary = gemini.retrieve_batch(
-            batch_id.strip(), int(max_edge), grayscale, on_progress,
+            batch_id.strip(), grayscale, on_progress,
         )
     except FileNotFoundError as e:
         return [], str(e)
@@ -181,70 +257,93 @@ MAX_RETRIES = 3
 RETRY_BASE_DELAY = 10
 
 
-def _enhance_with_retries(gemini, img_path, prompt, max_edge, grayscale, progress, idx, total):
-    basename = os.path.splitext(os.path.basename(img_path))[0]
-
-    for attempt in range(1, MAX_RETRIES + 1):
-        desc = f"[{idx}/{total}] {basename}"
-        if attempt > 1:
-            desc += f" (retry {attempt}/{MAX_RETRIES})"
-        progress((idx - 1) / total, desc=desc)
-
-        try:
-            image_data, mime_type = gemini.enhance_image(img_path, prompt)
-            if not image_data:
-                return None, "No image returned"
-            break
-        except ServerError as e:
-            if e.code in (503, 504) and attempt < MAX_RETRIES:
-                delay = RETRY_BASE_DELAY * attempt
-                progress((idx - 1) / total, desc=f"[{idx}/{total}] {basename} — {e.code}, retrying in {delay}s...")
-                time.sleep(delay)
-                continue
-            return None, f"Server error {e.code}"
-        except Exception as e:
-            return None, str(e)
-
-    image_data, mime_type = postprocess_image(image_data, int(max_edge), grayscale)
-    ext = _mime_to_ext(mime_type)
-    out_name = f"enhanced_{basename}{ext}"
-    os.makedirs(PERSIST_DIR, exist_ok=True)
-    out_path = os.path.join(PERSIST_DIR, out_name)
-    with open(out_path, "wb") as f:
-        f.write(image_data)
-    return out_path, None
-
-
-def process_sequential(api_key, images, prompt, max_edge, grayscale, deskew, progress=gr.Progress()):
-    gemini = get_gemini(api_key)
+def process_sequential(api_key, images, prompt, grayscale, deskew, workers, model=None, progress=gr.Progress()):
+    gemini = get_gemini(api_key, model)
     if not gemini:
-        return [], "Enter your Gemini API key in the sidebar."
+        return [], [], "Enter your Gemini API key in the sidebar."
     if not images:
-        return [], "Upload images first."
+        return [], [], "Upload images first."
 
     full_prompt = build_prompt(prompt, deskew)
     if not full_prompt.strip():
-        return [], "Enter an enhancement prompt."
+        return [], [], "Enter an enhancement prompt."
 
-    total = len(images)
+    valid, errors = validate_files(images)
+    if not valid:
+        return [], [], f"No valid images. {'; '.join(errors)}"
+
+    total = len(valid)
+    max_workers = max(1, min(int(workers), 5))
+
+    progress(0, desc=f"Processing {total} images ({max_workers} workers)...")
+
+    results_lock = threading.Lock()
+    completed_count = [0]
+
+    def enhance_one(img_path):
+        basename = os.path.splitext(os.path.basename(img_path))[0]
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                image_data, mime_type = gemini.enhance_image(img_path, full_prompt)
+                if not image_data:
+                    with results_lock:
+                        completed_count[0] += 1
+                        progress(completed_count[0] / total, desc=f"[{completed_count[0]}/{total}] {basename} — no image returned")
+                    return {"input": img_path, "error": "No image returned", "success": False}
+                break
+            except ServerError as e:
+                if e.code == 429:
+                    delay = RETRY_BASE_DELAY * attempt * 2
+                    time.sleep(delay)
+                    continue
+                if e.code in (503, 504) and attempt < MAX_RETRIES:
+                    delay = RETRY_BASE_DELAY * attempt
+                    time.sleep(delay)
+                    continue
+                with results_lock:
+                    completed_count[0] += 1
+                return {"input": img_path, "error": f"Server error {e.code}", "success": False}
+            except Exception as e:
+                with results_lock:
+                    completed_count[0] += 1
+                return {"input": img_path, "error": str(e), "success": False}
+
+        image_data, mime_type = postprocess_image(image_data, grayscale)
+        ext = _mime_to_ext(mime_type)
+        out_name = f"enhanced_{basename}{ext}"
+        os.makedirs(PERSIST_DIR, exist_ok=True)
+        out_path = os.path.join(PERSIST_DIR, out_name)
+        with open(out_path, "wb") as f:
+            f.write(image_data)
+
+        with results_lock:
+            completed_count[0] += 1
+            progress(completed_count[0] / total, desc=f"[{completed_count[0]}/{total}] {basename}")
+
+        return {"input": img_path, "data": image_data, "ext": ext, "success": True, "output": out_path}
+
     gallery_paths = []
+    original_paths = []
     failed = []
 
-    for i, img_path in enumerate(images, start=1):
-        out_path, err = _enhance_with_retries(
-            gemini, img_path, full_prompt, max_edge, grayscale, progress, i, total,
-        )
-        if out_path:
-            gallery_paths.append(out_path)
-        else:
-            name = os.path.basename(img_path)
-            failed.append(f"{name} ({err})")
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(enhance_one, img): img for img in valid}
+        for future in as_completed(futures):
+            r = future.result()
+            if r["success"]:
+                gallery_paths.append(r["output"])
+                original_paths.append(r["input"])
+            else:
+                name = os.path.basename(r["input"])
+                failed.append(f"{name} ({r['error']})")
 
     progress(1.0, desc="Done")
     summary = f"Done. {len(gallery_paths)}/{total} enhanced."
     if failed:
         summary += f" Failed: {'; '.join(failed)}"
-    return gallery_paths, summary
+    if errors:
+        summary += f" Skipped: {'; '.join(errors)}"
+    return gallery_paths, original_paths, summary
 
 
 def export_all_batch():
@@ -265,6 +364,8 @@ def export_all_batch():
 
 # --- UI ---
 
+prompt_choices = list(PROMPT_LIBRARY.keys())
+
 with gr.Blocks(title="Gemini Image Enhancer") as app:
     gr.HTML("""
         <div class="app-header">
@@ -283,43 +384,68 @@ with gr.Blocks(title="Gemini Image Enhancer") as app:
                 info="Get one at aistudio.google.com",
             )
 
+            with gr.Accordion("Settings", open=False):
+                model_select = gr.Dropdown(
+                    label="Model",
+                    choices=MODEL_OPTIONS,
+                    value=GEMINI_MODEL,
+                    allow_custom_value=True,
+                )
+
+            cache_btn = gr.Button("Clear Cache", variant="secondary")
+            cache_status = gr.Textbox(show_label=False, interactive=False, elem_classes=["status-text"])
+
         with gr.Column(scale=1):
             with gr.Tabs():
                 # --- Sequential (primary) ---
                 with gr.Tab("Sequential"):
                     seq_input = gr.File(label="Upload", file_count="multiple", file_types=["image"])
+                    with gr.Row():
+                        seq_preset = gr.Dropdown(label="Prompt Preset", choices=prompt_choices, value="Academic Publication", scale=1)
+                        seq_workers = gr.Slider(minimum=1, maximum=5, value=3, step=1, label="Workers", scale=1)
                     seq_prompt = gr.Textbox(label="Prompt", value=DEFAULT_PROMPT, lines=3)
                     with gr.Row():
-                        seq_max_edge = gr.Slider(minimum=300, maximum=1500, value=OUTPUT_MAX_EDGE, step=100, label="Max Edge (px)")
                         seq_grayscale = gr.Checkbox(label="Grayscale", value=OUTPUT_GRAYSCALE)
                         seq_deskew = gr.Checkbox(label="Auto Deskew", value=True)
                     with gr.Row():
                         seq_btn = gr.Button("Process Sequentially", variant="primary")
                         export_seq_btn = gr.DownloadButton("Export ZIP", variant="secondary")
-                    seq_gallery = gr.Gallery(label="Results", columns=4, height=260)
+                    with gr.Row():
+                        with gr.Column():
+                            gr.Markdown("**Original**")
+                            seq_original_gallery = gr.Gallery(columns=4, height=200)
+                        with gr.Column():
+                            gr.Markdown("**Enhanced**")
+                            seq_gallery = gr.Gallery(label="Results", columns=4, height=200)
                     seq_status = gr.Textbox(show_label=False, interactive=False, elem_classes=["status-text"])
 
                 # --- Single ---
                 with gr.Tab("Single"):
                     single_input = gr.Image(label="Upload", type="filepath")
+                    single_preset = gr.Dropdown(label="Prompt Preset", choices=prompt_choices, value="Academic Publication")
                     prompt = gr.Textbox(label="Prompt", value=DEFAULT_PROMPT, lines=3)
                     with gr.Row():
-                        max_edge = gr.Slider(minimum=300, maximum=1500, value=OUTPUT_MAX_EDGE, step=100, label="Max Edge (px)")
                         grayscale = gr.Checkbox(label="Grayscale", value=OUTPUT_GRAYSCALE)
                         deskew = gr.Checkbox(label="Auto Deskew", value=True)
                     with gr.Row():
                         single_btn = gr.Button("Enhance", variant="primary")
                         export_single_btn = gr.DownloadButton("Download", variant="secondary")
-                    single_result = gr.Image(label="Result", type="filepath")
+                    with gr.Row():
+                        with gr.Column():
+                            gr.Markdown("**Original**")
+                            single_original = gr.Image(label="Original", type="filepath", interactive=False)
+                        with gr.Column():
+                            gr.Markdown("**Enhanced**")
+                            single_result = gr.Image(label="Result", type="filepath")
                     single_status = gr.Textbox(show_label=False, interactive=False, elem_classes=["status-text"])
 
                 # --- Batch ---
                 with gr.Tab("Batch"):
                     gr.Markdown("### Submit Batch Job")
                     batch_input = gr.File(label="Upload", file_count="multiple", file_types=["image"])
+                    batch_preset = gr.Dropdown(label="Prompt Preset", choices=prompt_choices, value="Academic Publication")
                     batch_prompt = gr.Textbox(label="Prompt", value=DEFAULT_PROMPT, lines=3)
                     with gr.Row():
-                        batch_max_edge = gr.Slider(minimum=300, maximum=1500, value=OUTPUT_MAX_EDGE, step=100, label="Max Edge (px)")
                         batch_grayscale = gr.Checkbox(label="Grayscale", value=OUTPUT_GRAYSCALE)
                         batch_deskew = gr.Checkbox(label="Auto Deskew", value=True)
                     submit_btn = gr.Button("Submit Batch", variant="primary")
@@ -347,38 +473,51 @@ with gr.Blocks(title="Gemini Image Enhancer") as app:
                     result_gallery = gr.Gallery(label="Results", columns=4, height=260)
 
     # --- Events ---
+    # Prompt presets
+    seq_preset.select(on_preset_select, inputs=[seq_preset], outputs=[seq_prompt])
+    single_preset.select(on_preset_select, inputs=[single_preset], outputs=[prompt])
+    batch_preset.select(on_preset_select, inputs=[batch_preset], outputs=[batch_prompt])
+
+    # Single
     single_btn.click(
         process_single,
-        inputs=[api_key, single_input, prompt, max_edge, grayscale, deskew],
-        outputs=[single_result, single_status],
+        inputs=[api_key, single_input, prompt, grayscale, deskew, model_select],
+        outputs=[single_result, single_original, single_status],
     )
     export_single_btn.click(
         lambda path: path if path and os.path.exists(path) else None,
         inputs=[single_result],
         outputs=export_single_btn,
     )
+
+    # Batch
     submit_btn.click(
         submit_batch_job,
-        inputs=[api_key, batch_input, batch_prompt, batch_max_edge, batch_grayscale, batch_deskew],
+        inputs=[api_key, batch_input, batch_prompt, batch_grayscale, batch_deskew, model_select],
         outputs=[batch_submit_status, batch_id_display, retrieve_batch_id],
     )
     check_btn.click(
         check_batch_status,
-        inputs=[api_key, retrieve_batch_id],
+        inputs=[api_key, retrieve_batch_id, model_select],
         outputs=[batch_retrieve_status],
     )
     retrieve_btn.click(
         retrieve_batch_results,
-        inputs=[api_key, retrieve_batch_id, batch_max_edge, batch_grayscale],
+        inputs=[api_key, retrieve_batch_id, batch_grayscale, model_select],
         outputs=[result_gallery, batch_retrieve_status],
     )
     export_batch_btn.click(export_all_batch, outputs=export_batch_btn)
+
+    # Sequential
     seq_btn.click(
         process_sequential,
-        inputs=[api_key, seq_input, seq_prompt, seq_max_edge, seq_grayscale, seq_deskew],
-        outputs=[seq_gallery, seq_status],
+        inputs=[api_key, seq_input, seq_prompt, seq_grayscale, seq_deskew, seq_workers, model_select],
+        outputs=[seq_gallery, seq_original_gallery, seq_status],
     )
     export_seq_btn.click(export_all_batch, outputs=export_seq_btn)
+
+    # Cache
+    cache_btn.click(clear_cache, outputs=[cache_status])
 
 if __name__ == "__main__":
     app.launch(
