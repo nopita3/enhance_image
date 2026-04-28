@@ -3,17 +3,24 @@ import io
 import json
 import mimetypes
 import os
+import shutil
 import tempfile
-import time
+import uuid
 
 from PIL import Image
 from google import genai
 from google.genai import types
 from google.genai.errors import ServerError
 
+from services.database import (
+    get_file_map,
+    insert_batch_files,
+    insert_batch_history,
+    update_file_status,
+)
+
 mimetypes.init()
 
-BATCH_META_DIR = os.path.join(tempfile.gettempdir(), "gemini_enhancer_meta")
 MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB Gemini limit
 MAX_RETRIES = 3
 RETRY_BASE_DELAY = 10
@@ -37,6 +44,19 @@ def _guess_mime(path):
     return mime or "image/png"
 
 
+def _ascii_safe_path(image_path):
+    """Return the original path if filename is ASCII, otherwise copy to a temp ASCII filename."""
+    basename = os.path.basename(image_path)
+    try:
+        basename.encode("ascii")
+        return image_path, False
+    except UnicodeEncodeError:
+        ext = os.path.splitext(image_path)[1] or ".bin"
+        safe = os.path.join(tempfile.gettempdir(), f"{uuid.uuid4().hex}{ext}")
+        shutil.copy2(image_path, safe)
+        return safe, True
+
+
 class GeminiService:
     def __init__(self, api_key, model="gemini-3.1-flash-image-preview"):
         self.client = genai.Client(api_key=api_key)
@@ -47,7 +67,12 @@ class GeminiService:
         if size > MAX_FILE_SIZE:
             raise ValueError(f"File too large: {size // 1024 // 1024}MB (max 20MB)")
 
-        uploaded_file = self.client.files.upload(file=image_path, config={"mime_type": _guess_mime(image_path)})
+        upload_path, was_copied = _ascii_safe_path(image_path)
+        try:
+            uploaded_file = self.client.files.upload(file=upload_path, config={"mime_type": _guess_mime(image_path)})
+        finally:
+            if was_copied:
+                os.remove(upload_path)
 
         response = self.client.models.generate_content(
             model=self.model,
@@ -77,9 +102,15 @@ class GeminiService:
             size = os.path.getsize(image_path)
             if size > MAX_FILE_SIZE:
                 raise ValueError(f"File too large: {os.path.basename(image_path)} ({size // 1024 // 1024}MB, max 20MB)")
-            uploaded = self.client.files.upload(file=image_path, config={"mime_type": _guess_mime(image_path)})
+            upload_path, was_copied = _ascii_safe_path(image_path)
+            try:
+                uploaded = self.client.files.upload(file=upload_path, config={"mime_type": _guess_mime(image_path)})
+            finally:
+                if was_copied:
+                    os.remove(upload_path)
             uploaded_files.append({
                 "path": image_path,
+                "original_name": os.path.basename(image_path),
                 "file_uri": uploaded.uri,
                 "mime_type": uploaded.mime_type,
             })
@@ -119,7 +150,7 @@ class GeminiService:
         jsonl_path = os.path.join(tempfile.gettempdir(), "gemini_batch_input.jsonl")
         with open(jsonl_path, "w", encoding="utf-8") as f:
             for req in batch_requests:
-                f.write(json.dumps(req) + "\n")
+                f.write(json.dumps(req, ensure_ascii=True) + "\n")
 
         batch_file = self.client.files.upload(file=jsonl_path, config={"mime_type": "application/jsonl"})
 
@@ -132,7 +163,11 @@ class GeminiService:
         if progress_callback:
             progress_callback(total, total, phase="submitting")
 
-        self._save_batch_meta(batch_id, uploaded_files, prompt)
+        try:
+            insert_batch_history(batch_id, self.model, total)
+            insert_batch_files(batch_id, uploaded_files)
+        except Exception:
+            pass
 
         try:
             os.remove(jsonl_path)
@@ -140,24 +175,6 @@ class GeminiService:
             pass
 
         return batch_id
-
-    def _save_batch_meta(self, batch_id, uploaded_files, prompt):
-        os.makedirs(BATCH_META_DIR, exist_ok=True)
-        file_map = {}
-        for i, uf in enumerate(uploaded_files):
-            custom_id = f"session_{i+1}"
-            file_map[custom_id] = uf["path"]
-        meta = {
-            "batch_id": batch_id,
-            "model": self.model,
-            "prompt": prompt,
-            "create_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "file_map": file_map,
-        }
-        safe_name = batch_id.replace("/", "_")
-        meta_path = os.path.join(BATCH_META_DIR, f"{safe_name}.json")
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
 
     def check_batch(self, batch_id):
         try:
@@ -180,18 +197,13 @@ class GeminiService:
         return {"status": "PROCESSING", "state_detail": state, "error_message": ""}
 
     def retrieve_batch(self, batch_id, grayscale=True, progress_callback=None):
-        safe_name = batch_id.replace("/", "_")
-        meta_path = os.path.join(BATCH_META_DIR, f"{safe_name}.json")
-        if not os.path.exists(meta_path):
+        file_map = get_file_map(batch_id)
+        if not file_map:
             raise FileNotFoundError(
                 f"No local metadata found for batch {batch_id}. "
                 "Results can only be retrieved from the same session that submitted the job."
             )
 
-        with open(meta_path, "r", encoding="utf-8") as f:
-            meta = json.load(f)
-
-        file_map = meta["file_map"]
         total = len(file_map)
 
         status_info = self.check_batch(batch_id)
@@ -223,16 +235,19 @@ class GeminiService:
 
             if not entry:
                 results.append({"input": input_path, "error": "No result in batch output", "success": False})
+                update_file_status(batch_id, custom_id, "FAILED", "No result in batch output")
                 continue
 
             try:
                 if "error" in entry:
                     results.append({"input": input_path, "error": str(entry["error"]), "success": False})
+                    update_file_status(batch_id, custom_id, "FAILED", str(entry["error"]))
                     continue
 
                 response = entry.get("response", {})
                 if "error" in response:
                     results.append({"input": input_path, "error": str(response["error"]), "success": False})
+                    update_file_status(batch_id, custom_id, "FAILED", str(response["error"]))
                     continue
 
                 choices = response.get("choices", [])
@@ -261,10 +276,13 @@ class GeminiService:
                     image_data, mime_type = postprocess_image(image_data, grayscale)
                     ext = _mime_to_ext(mime_type)
                     results.append({"input": input_path, "data": image_data, "ext": ext, "success": True})
+                    update_file_status(batch_id, custom_id, "SUCCESS")
                 else:
                     results.append({"input": input_path, "error": "No image in response", "success": False})
+                    update_file_status(batch_id, custom_id, "FAILED", "No image in response")
             except Exception as e:
                 results.append({"input": input_path, "error": str(e), "success": False})
+                update_file_status(batch_id, custom_id, "FAILED", str(e))
 
             if progress_callback:
                 idx = int(custom_id.split("_")[1])
@@ -273,15 +291,6 @@ class GeminiService:
         ok = sum(1 for r in results if r["success"])
         summary = f"Batch {batch_id}: {ok}/{total} images retrieved."
         return results, summary
-
-
-def load_batch_meta(batch_id):
-    safe_name = batch_id.replace("/", "_")
-    meta_path = os.path.join(BATCH_META_DIR, f"{safe_name}.json")
-    if not os.path.exists(meta_path):
-        return None
-    with open(meta_path, "r", encoding="utf-8") as f:
-        return json.load(f)
 
 
 def _mime_to_ext(mime_type):

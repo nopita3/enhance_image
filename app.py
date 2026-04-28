@@ -5,6 +5,7 @@ import signal
 import tempfile
 import threading
 import time
+import traceback
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -20,10 +21,12 @@ from config import (
 )
 from services.gemini_service import (
     GeminiService,
-    BATCH_META_DIR,
     postprocess_image,
     _mime_to_ext,
 )
+from services.database import init_db
+
+init_db()
 
 DESkew_SUFFIX = " Correct any skew or tilt to make the image perfectly aligned and straight."
 
@@ -32,9 +35,8 @@ PERSIST_DIR = os.path.join(tempfile.gettempdir(), "gemini_enhancer")
 
 
 def cleanup_on_exit():
-    for d in (PERSIST_DIR, BATCH_META_DIR):
-        if os.path.isdir(d):
-            shutil.rmtree(d, ignore_errors=True)
+    if os.path.isdir(PERSIST_DIR):
+        shutil.rmtree(PERSIST_DIR, ignore_errors=True)
 
 
 atexit.register(cleanup_on_exit)
@@ -95,11 +97,9 @@ def on_preset_select(preset_name):
 def clear_cache():
     cleared = 0
     freed = 0
-    for d in (PERSIST_DIR, BATCH_META_DIR):
-        if not os.path.isdir(d):
-            continue
-        for f in os.listdir(d):
-            fp = os.path.join(d, f)
+    if os.path.isdir(PERSIST_DIR):
+        for f in os.listdir(PERSIST_DIR):
+            fp = os.path.join(PERSIST_DIR, f)
             if os.path.isfile(fp):
                 freed += os.path.getsize(fp)
                 os.remove(fp)
@@ -179,7 +179,8 @@ def submit_batch_job(api_key, images, prompt, grayscale, deskew, model=None, pro
     try:
         batch_id = gemini.submit_batch(valid, full_prompt, on_progress)
     except Exception as e:
-        return f"Error submitting batch: {e}", "", ""
+        tb = traceback.format_exc()
+        return f"Error submitting batch: {e}\n\n{tb}", "", ""
 
     total = len(valid)
     status = f"Batch submitted successfully! {total} images queued."
